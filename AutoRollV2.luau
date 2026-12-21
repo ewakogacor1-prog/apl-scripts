@@ -20,10 +20,24 @@ local Ramen = require(ReplicatedStorage.Shared.Ramen)
 local Raid = require(ReplicatedStorage.Shared.Raid)
 local BossRush = require(ReplicatedStorage.Shared.BossRush)
 local ServerClock = require(ReplicatedStorage.Shared.ServerClock)
-local BannerUI = require(ReplicatedStorage:WaitForChild("Client"):WaitForChild("BannerUI"))
-local RaidUI = require(ReplicatedStorage:WaitForChild("Client"):WaitForChild("RaidUI"))
-local BossRushUI = require(ReplicatedStorage:WaitForChild("Client"):WaitForChild("BossRushUI"))
-local PlayerData = require(ReplicatedStorage.Client.PlayerData)
+local ClientFolder = ReplicatedStorage:WaitForChild("Client")
+local function reqClient(name)
+	local mod = ClientFolder:FindFirstChild(name)
+	if not mod then
+		local screens = ClientFolder:FindFirstChild("Screens")
+		if screens then mod = screens:FindFirstChild(name) end
+	end
+	if not mod then
+		mod = ClientFolder:FindFirstChild(name, true) or ClientFolder:WaitForChild(name, 5)
+	end
+	if not mod then return {} end
+	local ok, res = pcall(require, mod)
+	return (ok and res) or {}
+end
+local BannerUI = reqClient("BannerUI")
+local RaidUI = reqClient("RaidUI")
+local BossRushUI = reqClient("BossRushUI")
+local PlayerData = reqClient("PlayerData")
 
 for _ = 1, 150 do
 	local okD, d = pcall(PlayerData.Get)
