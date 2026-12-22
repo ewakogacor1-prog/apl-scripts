@@ -1002,6 +1002,10 @@ do
 		new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, dropScroll)
 		local dropOwner = nil
 		local function closeDropdown()
+			if dropOwner == nil then return end
+			for _, c in ipairs(dropScroll:GetChildren()) do
+				if c:IsA("TextButton") then c:Destroy() end
+			end
 			dropOverlay.Visible = false
 			dropOwner = nil
 		end
@@ -1015,9 +1019,7 @@ do
 				closeDropdown()
 				return
 			end
-			for _, c in ipairs(dropScroll:GetChildren()) do
-				if c:IsA("TextButton") then c:Destroy() end
-			end
+			closeDropdown()
 			for i, o in ipairs(options) do
 				local isSel = (o.value == curVal)
 				local it = new("TextButton", {
@@ -1108,6 +1110,16 @@ do
 
 		-- minim: sisakan bilah atas saja (tidak ada halaman yang dirender)
 		local minimized = false
+		local pendingLists = {}
+		local function refreshVisibleLists()
+			if minimized or not sg.Enabled then return end
+			for render, frame in pairs(pendingLists) do
+				if frame.Visible then
+					pendingLists[render] = nil
+					render()
+				end
+			end
+		end
 		local function setMinimized(on)
 			minimized = on
             titleText.Text = on and "APL AFK" or (opts.title or "Anime Pixel Legends")
@@ -1115,6 +1127,7 @@ do
 			closeDropdown()
 			sidebar.Visible = not on
 			content.Visible = not on
+			refreshVisibleLists()
 			minBtn.Text = on and "+" or "-"
 			tw(main, { Size = on and UDim2.fromOffset(310, TOP_H) or UDim2.fromOffset(DESIGN_W, DESIGN_H) })
 			relayout()
@@ -1529,12 +1542,6 @@ do
 				end
 				Hub.Conn(b.MouseButton1Click, function()
 					if not ctrl._enabled then return end
-					if info.confirm and not confirming then
-						confirming = true
-						paint()
-						tok = later(4, revert)
-						return
-					end
 					if confirming then
 						confirming = false
 						cancel(tok)
@@ -1838,20 +1845,27 @@ do
 					sf.Size = UDim2.new(1, 0, 0, h)
 					r.Size = UDim2.new(1, 0, 0, h + 14)
 				end
+				local function refreshList()
+					if frame.Visible and sg.Enabled and not minimized then
+						rebuild()
+					else
+						pendingLists[rebuild] = frame
+					end
+				end
 				table.insert(reflowers, function()
 					ctrl._sig = nil -- tinggi baris list berubah saat mode ringkas
-					rebuild()
+					refreshList()
 				end)
 				function ctrl:Set(rows)
 					self._rows = (type(rows) == "table") and rows or {}
-					rebuild()
+					refreshList()
 				end
 				function ctrl:Clear()
 					self._rows = {}
-					rebuild()
+					refreshList()
 				end
 				function ctrl:Get() return self._rows end
-				rebuild()
+				refreshList()
 				return ctrl
 			end
 
@@ -1909,6 +1923,7 @@ do
 				other.frame.Visible = (pid == id)
 			end
 			win.current = pg
+			refreshVisibleLists()
 			styleNav()
 			pg.frame.CanvasPosition = Vector2.zero
 			if type(opts.onShow) == "function" then opts.onShow(id) end
@@ -1924,6 +1939,7 @@ do
 		function win.Open()
             if Hub.Perf then Hub.Perf.SetInteractive(not minimized) end
 			sg.Enabled = true
+			refreshVisibleLists()
 			floatBtn.Visible = false
 			relayout()
 		end
@@ -2463,6 +2479,9 @@ do
 	Hub.DefCfg("reforgeOn", false)
 	Hub.DefCfg("reforgeGearId", nil)
 	Hub.DefCfg("reforgeTier", "S")
+	Hub.DefCfg("sellLimitedOn", false)
+	Hub.DefCfg("sellLimitedCount", 10)
+	local manualSellRemaining = nil
 	Hub.DefCfg("ramenCookOn", false)
 	Hub.DefCfg("ramenEatOn", false)
 	Hub.DefCfg("ramenMealId", "taiyaki")
@@ -2801,6 +2820,52 @@ do
 				ctx.Status(string.format("Reforge jalan | %s | target %s+", cut(tostring(ex.grade or "?"), 6), tier))
 			end
 			return 0.1
+		end,
+	})
+
+	-- Limited tidak tercakup oleh Auto Sell bawaan game. Jual saat bag hampir penuh.
+	Hub.Worker({
+		flag = function() return cfg.sellLimitedOn == true or manualSellRemaining ~= nil end, key = "sellLimited", idleWait = 2,
+		step = function(ctx)
+			local d = ctx.Data()
+			local Meta = M.Meta
+			if type(d.gear) ~= "table" or type(Meta) ~= "table" then return 1 end
+			local count = 0
+			for _ in pairs(d.gear) do count += 1 end
+			local warnAt = Meta.BagWarn(d)
+			if manualSellRemaining == nil and count < warnAt then
+				ctx.Status(string.format("Bag %d/%d | jual Limited saat %d", count, Meta.BagCap(d), warnAt))
+				return 1
+			end
+			local ids = {}
+			for id, gear in pairs(d.gear) do
+				if gear.r == 6 and not gear.lk and id ~= cfg.reforgeGearId and not Meta.Wearer(d, id) then
+					ids[#ids + 1] = id
+					if #ids >= math.min(20, manualSellRemaining or 20) then break end
+				end
+			end
+			if #ids == 0 then
+				manualSellRemaining = nil
+				ctx.Status(string.format("Bag %d/%d | Limited yang bisa dijual tidak ada", count, Meta.BagCap(d)))
+				return 1
+			end
+			local _, res = Hub.Ask("Gear", "salvagemany", ids)
+			if not Hub.Ok(res) then
+				manualSellRemaining = nil
+				Hub.SetFlag("sellLimitedOn", false)
+				ctx.Status("Jual Limited ditolak: " .. cut(Hub.Msg(res, "gagal"), 44))
+				ctx.Fail(Hub.Msg(res, "gagal"))
+				return 1
+			end
+			ctx.OK()
+			if manualSellRemaining then
+				local sold = tonumber(res.extra and res.extra.n) or #ids
+				if sold <= 0 then manualSellRemaining = nil return 1 end
+				manualSellRemaining -= sold
+				if manualSellRemaining <= 0 then manualSellRemaining = nil end
+			end
+			ctx.Status(string.format("Terjual %d Limited | bag sebelumnya %d/%d", tonumber(res.extra and res.extra.n) or #ids, count, Meta.BagCap(d)))
+			return 2
 		end,
 	})
 
@@ -3264,6 +3329,18 @@ do
 				onChange = function(v) save("reforgeTier", v) end,
 			})
 			Hub.BindStatus("reforge", forgeTg)
+			page:Section("Jual Gear Limited")
+page:Choice({title="Jumlah jual",value=cfg.sellLimitedCount,options={{label="1",value=1},{label="5",value=5},{label="10",value=10},{label="20",value=20},{label="50",value=50},{label="Semua Limited",value=0}},onChange=function(v) save("sellLimitedCount",v) end})
+page:Button({title="Jual Limited sekarang",text="JUAL",confirm="JUAL PERMANEN?",desc="Sesuai jumlah pilihan. Gear terkunci dan dipakai dilewati.",onClick=function()
+if manualSellRemaining then return end
+manualSellRemaining = cfg.sellLimitedCount == 0 and math.huge or math.max(1,tonumber(cfg.sellLimitedCount) or 10)
+Hub.Status("sellLimited","Antrean jual aktif. Menunggu giliran worker.")
+end})
+			local sellTg = Hub.BindFlag(page, "sellLimitedOn", {
+				title = "Auto Jual Limited",
+				desc = "Saat bag hampir penuh. Gear terkunci, dipakai, dan target reforge dilewati.",
+			})
+			Hub.BindStatus("sellLimited", sellTg)
 			refreshCrestUnits()
 			refreshReforgeGear()
 		end,
@@ -4502,461 +4579,6 @@ do
 	end)
 end
 
--- ============================================================================
--- 32_ah: Auto Lelang - ritme & tampilan sama seperti hub lama.
--- Aturan game (Shared.Auction): 1 slot lelang + cooldown 15 menit tiap listing,
--- dan tiap listing berbiaya (ListFee). Item yang "mental" langsung dimasukkan lagi
--- setelah jeda ListGap game (tanpa jeda mundur). Setelah MASUK fitur tetap nyala dan
--- lanjut ke item berikutnya begitu slot + cooldown game mengizinkan.
--- Item gear/pet yang mental kembali ke bag dengan ID baru -> dilacak lewat kunci stabil.
--- ============================================================================
-do
-	local M, cfg, st = Hub.M, Hub.cfg, Hub.state
-	local T = Hub.UI.Theme
-
-	Hub.DefCfg("ahOn", false)
-	Hub.DefCfg("ahFilter", "All")
-	Hub.DefCfg("ahQty", 1)
-	Hub.DefCfg("ahPrice", 110)
-	Hub.DefCfg("ahBuyNow", 0)
-	Hub.DefCfg("ahHoursIdx", 1)
-	Hub.DefCfg("ahMode", "queue")
-	Hub.DefCfg("ahSelectedKey", nil)
-	Hub.DefCfg("ahMaxFee", 0)
-
-	st.ahSkipUntil = st.ahSkipUntil or {}   -- [kunci stabil] = waktu server boleh dicoba lagi
-	st.ahBounces = st.ahBounces or {}       -- [kunci stabil] = jumlah mental
-
-	local HOURS = { 0.25, 0.5, 1, 2 }
-	local HOUR_LABEL = { "15M", "30M", "1H", "2H" }
-	local GRADE_ORDER = { X = 7, SSS = 6, SS = 5, S = 4, A = 3, B = 2, C = 1, D = 0 }
-	local SETTLE_MAX = 12  -- detik: paling lama menunggu hasil satu listing (hub lama ± 10 dtk); lebih lama ditangani cek "hold"
-	local REFUSE_GAP = 1.2 -- detik antar percobaan kalau server menolak (lelang global penuh); hub lama ± 1 dtk
-	local MAX_SAME = 12    -- batas mental beruntun untuk item yang sama di mode antrean, setelah itu item lain dulu
-
-	local function callMod(fn, ...)
-		if type(fn) ~= "function" then return nil end
-		local pack = table.pack(pcall(fn, ...))
-		Hub.RestoreId()
-		if pack[1] then
-			return table.unpack(pack, 2, pack.n)
-		end
-		return nil
-	end
-
-	local function cut(s, n)
-		return tostring(s or ""):sub(1, n)
-	end
-
-	local function save(key, v)
-		cfg[key] = v
-		Hub.SaveCfg()
-	end
-
-	-- semua item di bag yang boleh di lelang (aturan dari Auction.Pick)
-	local function scanSellables(filter)
-		local Auction, Equip, Meta, Pets = M.Auction, M.Equip, M.Meta, M.Pets
-		if type(Auction) ~= "table" or type(Pets) ~= "table" then return {} end
-		local d = Hub.Data()
-		local rows = {}
-		local function pick(ref)
-			return callMod(Auction.Pick, d, ref)
-		end
-		if filter == "All" or filter == "Items" then
-			for _, s in ipairs(Pets.Stacks or {}) do
-				local have = tonumber(callMod(Pets.Eggs, d, s.key)) or 0
-				if have >= 1 and pick({ k = "stack", n = 1, id = s.key }) then
-					table.insert(rows, {
-						order = 0, score = have, k = "stack", id = s.key, max = have,
-						key = "stack:" .. tostring(s.key),
-						label = string.format("%s (x%d)", tostring(s.name or s.key), have),
-					})
-				end
-			end
-		end
-		if filter == "All" or filter == "Gear" then
-			for id, g in pairs(d.gear or {}) do
-				if type(g) == "table" and callMod(Equip and Equip.Is, g) then
-					local picked = pick({ k = "gear", id = id })
-					if picked then
-						local gr = callMod(Equip and Equip.Grade, g)
-						local gid = (type(gr) == "table" and gr.id) or "?"
-						local rInfo = Meta and type(Meta.GearRarities) == "table" and Meta.GearRarities[g.r] or nil
-						table.insert(rows, {
-							order = 1, k = "gear", id = id, max = 1,
-							score = (tonumber(g.r) or 0) * 100 + (GRADE_ORDER[gid] or 0),
-							key = string.format("gear:%s:%s:%s", tostring(g.t), tostring(g.r), tostring(g.l)),
-							label = string.format("%s [%s] (%s)", tostring(callMod(Auction.Name, picked) or "?"), gid, (rInfo and rInfo.name) or "?"),
-						})
-					end
-				end
-			end
-		end
-		if filter == "All" or filter == "Pets" then
-			for id, p in pairs(d.petBag or {}) do
-				local picked = pick({ k = "pet", id = id })
-				if picked then
-					local gr = callMod(Pets.Grade, p)
-					local gid = (type(gr) == "table" and gr.id) or "?"
-					local stars = tonumber(p.st) or 0
-					table.insert(rows, {
-						order = 2, k = "pet", id = id, max = 1,
-						score = (GRADE_ORDER[gid] or 0) * 100 + stars * 10,
-						key = string.format("pet:%s:%d", tostring(p.k), stars),
-						label = string.format("%s [%s]%s", tostring(callMod(Auction.Name, picked) or "?"), gid, stars > 0 and (" " .. string.rep("*", stars)) or ""),
-					})
-				end
-			end
-		end
-		table.sort(rows, function(a, b)
-			if a.order ~= b.order then return a.order < b.order end
-			if a.score ~= b.score then return a.score > b.score end
-			return a.key < b.key
-		end)
-		return rows
-	end
-
-	-- biaya pasang + rentang harga sah untuk satu kandidat
-	local function feeInfo(cand)
-		local Auction = M.Auction
-		if type(Auction) ~= "table" then return 0, 1, nil end
-		local ref = (cand.k == "stack") and { k = "stack", n = 1, id = cand.id } or { k = cand.k, id = cand.id }
-		local picked = callMod(Auction.Pick, Hub.Data(), ref)
-		if not picked then return 0, 1, nil end
-		local fee = tonumber(callMod(Auction.ListFee, picked)) or 0
-		local lo, hi = callMod(Auction.Range, picked)
-		return fee, tonumber(lo) or 1, tonumber(hi) or nil
-	end
-
-	local function matches(r)
-		-- mode "single": hanya item yang dipilih (belum memilih = semua boleh)
-		if (cfg.ahMode or "queue") == "single" and cfg.ahSelectedKey and r.key ~= cfg.ahSelectedKey then return false end
-		return true
-	end
-
-	-- kandidat berikutnya yang boleh dicoba sekarang
-	local function nextCandidate(rows, now)
-		local maxFee = math.max(0, math.floor(tonumber(cfg.ahMaxFee) or 0))
-		local pick, ready, delayed = nil, 0, 0
-		for _, r in ipairs(rows) do
-			if matches(r) then
-				if (st.ahSkipUntil[r.key] or 0) > now then
-					delayed += 1
-				elseif maxFee > 0 and (feeInfo(r)) > maxFee then
-					-- terlalu mahal buat dipasang: dilewati
-				else
-					ready += 1
-					if not pick then pick = r end
-				end
-			end
-		end
-		return pick, ready, delayed
-	end
-
-	local function logStamp(log)
-		local top = type(log) == "table" and log[1] or nil
-		if type(top) ~= "table" then return "0" end
-		return tostring(top.at) .. ":" .. tostring(top.k) .. ":" .. tostring(top.p) .. ":" .. tostring(#log)
-	end
-
-	-- ------------------------------------------------------------------ worker
-	local function findByKey(rows, key)
-		if key == nil then return nil end
-		for _, r in ipairs(rows) do
-			if r.key == key then return r end
-		end
-		return nil
-	end
-
-	Hub.Worker({
-		flag = "ahOn", key = "ah", idleWait = 2, activeWait = 1, maxErrors = 12,
-		step = function(ctx)
-			local Auction = M.Auction
-			if type(Auction) ~= "table" then
-				ctx.Off("Modul lelang tidak ada")
-				return 1
-			end
-			local d = ctx.Data()
-			local ah = type(d.ah) == "table" and d.ah or {}
-			local outN, holdN = Hub.Count(ah.out), Hub.Count(ah.hold)
-			local slots = tonumber(callMod(Auction.Slots, d)) or 1
-			local now = ctx.Now()
-			local gap = (tonumber(Auction.ListGap) or 2) + 0.1 -- jeda game sendiri antar dua listing
-
-			-- 1) slot penuh: tunggu sampai lelang selesai (fitur tetap nyala)
-			if outN >= slots then
-				ctx.Status(string.format("Di lelang: %d item (slot penuh) | cek lagi 60 dtk", outN))
-				return 60
-			end
-			-- 2) masih diproses server
-			if holdN > 0 then
-				ctx.Status("Menunggu proses lelang...")
-				return 0.5
-			end
-			-- 3) cooldown listing dari game
-			local cd = tonumber(callMod(Auction.CooldownLeft, d, now)) or 0
-			if cd > 0 then
-				ctx.Status("Cooldown lelang: " .. Hub.FmtClock(cd))
-				return math.min(cd, 30) + 0.2
-			end
-			-- 4) item yang mau dipasang.
-			--    Baru saja ditolak server (lelang global penuh): item yang sama dicoba lagi tanpa memindai bag ulang.
-			local single = ((cfg.ahMode or "queue") == "single")
-			local cand, ready
-			if st.ahCand and st.ahLast == "refused" and (os.clock() - (st.ahCandAt or 0)) < 10 then
-				cand = st.ahCand
-			else
-				local rows = scanSellables(single and "All" or (cfg.ahFilter or "All"))
-				if single then
-					cand = findByKey(rows, cfg.ahSelectedKey)
-					if not cand then
-						if cfg.ahSelectedKey == nil and rows[1] then
-							-- belum pernah memilih: pakai item pertama (seperti hub lama)
-							cfg.ahSelectedKey = rows[1].key
-							cand = rows[1]
-						else
-							-- item pilihan sudah terjual / tidak ada di bag: matikan (seperti hub lama)
-							ctx.Off("Item pilihan sudah masuk / tidak ada di bag")
-							return 5
-						end
-					end
-				else
-					-- item yang baru mental dimasukkan lagi duluan (ala hub lama), selama belum terlalu sering berturut-turut
-					local rk, rn = st.ahRetryKey, (st.ahRetryN or 0)
-					if rk and rn < MAX_SAME and (st.ahSkipUntil[rk] or 0) <= now then
-						cand = findByKey(rows, rk)
-					end
-					local delayed
-					if not cand then
-						cand, ready, delayed = nextCandidate(rows, now)
-					end
-					if not cand then
-						if #rows == 0 or (ready == 0 and delayed == 0) then
-							ctx.Status("Tidak ada item yang bisa di lelang")
-						else
-							ctx.Status("Semua item ditunda (mental) | cek lagi 30 dtk")
-						end
-						return 30
-					end
-				end
-			end
-
-			local idx = math.clamp(math.floor(tonumber(cfg.ahHoursIdx) or 1), 1, 4)
-			local qty = math.clamp(math.floor(tonumber(cfg.ahQty) or 1), 1, cand.max or 1)
-			local _, lo, hi = feeInfo(cand)
-			local price = math.max(tonumber(lo) or 1, math.floor(tonumber(cfg.ahPrice) or 110))
-			if hi and price > hi then price = hi end
-			local buyout = math.floor(tonumber(cfg.ahBuyNow) or 0)
-			if buyout < 1 then buyout = nil end
-
-			ctx.Status(string.format("Mengirim...  |  %s (x%d) @ %s", cut(cand.label, 26), qty, Hub.FmtInt(price)))
-			local before = { out = outN, log = logStamp(ah.log) }
-			st.ahCand, st.ahCandAt, st.ahLast = cand, os.clock(), "sent"
-			local _, res = Hub.Ask("Auction", "list", { k = cand.k, id = cand.id, n = qty }, { p = price, h = HOURS[idx], b = buyout })
-			if not Hub.Ok(res) then
-				-- ditolak server (lelang global penuh dll): sama seperti hub lama, langsung dicoba lagi tanpa jeda mundur
-				local msg = Hub.Msg(res, "gagal")
-				st.ahLast = "refused"
-				if string.find(string.lower(msg), "full", 1, true) then
-					ctx.Status("Lelang global penuh | masukin lagi otomatis...")
-				else
-					ctx.Status("Ditolak: " .. cut(msg, 40) .. " | coba lagi")
-				end
-				return REFUSE_GAP
-			end
-
-			-- 5) tunggu hasil (dicek cepat seperti hub lama): masuk lelang, atau mental (kembali ke bag)
-			local t0 = os.clock()
-			local listed, seenHold = false, false
-			while Hub.IsAlive() and (os.clock() - t0) < SETTLE_MAX do
-				Hub.Wait(0.25)
-				d = ctx.Data()
-				ah = type(d.ah) == "table" and d.ah or {}
-				if Hub.Count(ah.out) > before.out then
-					listed = true
-					break
-				end
-				local top = type(ah.log) == "table" and ah.log[1] or nil
-				local bounced = type(top) == "table" and top.k == "back" and logStamp(ah.log) ~= before.log
-				local holdNow = Hub.Count(ah.hold)
-				if holdNow > 0 then seenHold = true end
-				if bounced or (seenHold and holdNow == 0) then break end
-			end
-
-			if listed then
-				st.ahListed = (st.ahListed or 0) + 1
-				st.ahBounces[cand.key] = nil
-				st.ahSkipUntil[cand.key] = nil
-				st.ahRetryKey, st.ahRetryN = nil, 0
-				st.ahBounceTotal = 0
-				st.ahLast = nil
-				ctx.OK()
-				ctx.Status(string.format("MASUK #%d  |  %s @ %s (%s)", st.ahListed, cut(cand.label, 22), Hub.FmtInt(price), HOUR_LABEL[idx]))
-				return 3
-			end
-
-			-- mental: sama seperti hub lama - item ini langsung dimasukkan lagi setelah jeda ListGap game
-			local k = cand.key
-			local n = (st.ahBounces[k] or 0) + 1
-			st.ahBounces[k] = n
-			st.ahBounceTotal = (st.ahBounceTotal or 0) + 1
-			st.ahRetryN = (st.ahRetryKey == k) and (st.ahRetryN + 1) or 1
-			st.ahRetryKey = k
-			st.ahLast = nil
-			ctx.OK()
-			if (not single) and st.ahRetryN >= MAX_SAME then
-				-- terlalu sering mental berturut-turut: beri jalan item lain dulu, item ini dicoba lagi nanti
-				st.ahSkipUntil[k] = now + 300
-				st.ahRetryKey, st.ahRetryN = nil, 0
-				ctx.Status(string.format("Mental x%d: %s | item lain dulu", n, cut(cand.label, 20)))
-			else
-				ctx.Status(string.format("Mental #%d  |  masukin lagi otomatis...", st.ahBounceTotal))
-			end
-			return gap
-		end,
-	})
-
-	-- ------------------------------------------------------------------ halaman
-	-- Susunannya sama persis dengan hub lama: tombol filter + list item, lalu Qty/Harga/BuyNow + Max/Min.
-	local listCtrl, refreshList, inputsCtrl = nil, nil, nil
-
-	local function tagOf(k)
-		return (k == "stack" and "ITEM") or (k == "gear" and "GEAR") or "PET"
-	end
-
-	local function selectedRow(rows)
-		return findByKey(rows or {}, cfg.ahSelectedKey)
-	end
-
-	local function pickItem(row)
-		save("ahSelectedKey", row.key)
-		-- qty nggak boleh melebihi jumlah item yang dimiliki (sama seperti hub lama)
-		local qty = math.clamp(math.floor(tonumber(cfg.ahQty) or 1), 1, math.max(1, tonumber(row.max) or 1))
-		if qty ~= math.floor(tonumber(cfg.ahQty) or 1) then
-			save("ahQty", qty)
-			if inputsCtrl then inputsCtrl:Set(1, qty, true) end
-		end
-		refreshList()
-		Hub.Status("ahQueue", "Dipilih: " .. cut(row.label, 40))
-	end
-
-	refreshList = function()
-		if not listCtrl then return end
-		local rows = scanSellables(cfg.ahFilter or "All")
-		-- aturan pilihan seperti hub lama: belum pernah memilih -> item pertama; pilihan lama tidak ada di daftar -> kosong
-		local sel = selectedRow(rows)
-		if not sel then
-			if cfg.ahSelectedKey then
-				cfg.ahSelectedKey = nil
-			elseif rows[1] then
-				cfg.ahSelectedKey = rows[1].key
-				sel = rows[1]
-			end
-		end
-		local out = {}
-		for _, r in ipairs(rows) do
-			if #out < 60 then
-				table.insert(out, {
-					key = r.key, max = r.max,
-					title = string.format("[%s]  %s", tagOf(r.k), r.label),
-					selected = (r.key == cfg.ahSelectedKey),
-					onClick = pickItem,
-				})
-			end
-		end
-		listCtrl:Set(out)
-		Hub.Status("ahQueue", string.format("%d item siap (%s)", #out, tostring(cfg.ahFilter or "All")))
-	end
-
-	-- harga start terendah untuk satu item: saran minimum per-rarity dari game (UnitRange),
-	-- lalu batasan generik (PriceRange), terakhir fallback feeInfo
-	local function minPriceOf(sel, qty)
-		local Auction = M.Auction
-		if type(Auction) ~= "table" then return 100 end
-		local ref = (sel.k == "stack") and { k = "stack", t = sel.id, n = qty }
-			or callMod(Auction.Pick, Hub.Data(), { k = sel.k, id = sel.id })
-		if type(ref) ~= "table" then
-			local _, lo2 = feeInfo(sel)
-			return math.max(1, math.floor(tonumber(lo2) or 100))
-		end
-		local lo = tonumber((callMod(Auction.UnitRange, ref)))
-		if not lo then lo = tonumber((callMod(Auction.PriceRange, ref, qty))) end
-		if not lo then
-			local _, lo2 = feeInfo(sel)
-			lo = tonumber(lo2)
-		end
-		return math.max(1, math.floor(lo or 100))
-	end
-
-	-- Max/Min (ala hub lama): Qty = jumlah maksimal item terpilih, Harga = harga start terendah yang diterima game
-	local function maxMin()
-		local sel = selectedRow(scanSellables(cfg.ahFilter or "All"))
-		if not sel then return end
-		local qty = math.clamp(math.floor(tonumber(sel.max) or 1), 1, 100)
-		save("ahQty", qty)
-		save("ahPrice", minPriceOf(sel, qty))
-		if inputsCtrl then
-			inputsCtrl:Set(1, cfg.ahQty, true)
-			inputsCtrl:Set(2, cfg.ahPrice, true)
-		end
-		Hub.Status("ahQueue", string.format("Set Qty %d  |  Min %s gems", cfg.ahQty, Hub.FmtInt(cfg.ahPrice)))
-	end
-
-	Hub.RegisterPage({
-		id = "auction", name = "Auto Lelang", order = 50,
-		build = function(page)
-			page:Section("Pilih Item dari Bag")
-			page:Segment({
-				options = {
-					{ label = "All", value = "All" }, { label = "Items", value = "Items" },
-					{ label = "Pets", value = "Pets" }, { label = "Gear", value = "Gear" },
-				},
-				value = cfg.ahFilter or "All",
-				onChange = function(v)
-					save("ahFilter", v)
-					refreshList()
-				end,
-				extra = { text = "Refresh", onClick = function() refreshList() end },
-			})
-			listCtrl = page:List({ max = 60, height = 108 })
-
-			page:Section("Pengaturan & Jalankan Lelang")
-			inputsCtrl = page:Inputs({
-				fields = {
-					{ label = "Qty", width = 0.19, value = cfg.ahQty, min = 1, max = 100, onChange = function(n) save("ahQty", n) end },
-					{ label = "Harga", width = 0.30, value = cfg.ahPrice, min = 1, fmt = true, onChange = function(n) save("ahPrice", n) end },
-					{ label = "BuyNow", width = 0.27, value = cfg.ahBuyNow, min = 0, fmt = true, blankZero = true, onChange = function(n) save("ahBuyNow", n) end },
-				},
-				button = { text = "Max/Min", onClick = maxMin },
-			})
-			page:Choice({
-				title = "Durasi Lelang", value = math.clamp(math.floor(tonumber(cfg.ahHoursIdx) or 1), 1, 4),
-				options = {
-					{ label = "15M", value = 1 }, { label = "30M", value = 2 }, { label = "1H", value = 3 }, { label = "2H", value = 4 },
-				},
-				onChange = function(v) save("ahHoursIdx", math.floor(tonumber(v) or 1)) end,
-			})
-			page:Choice({
-				title = "Setelah Masuk", value = cfg.ahMode or "queue",
-				options = {
-					{ label = "Lanjut item lain", value = "queue" },
-					{ label = "Item pilihan saja", value = "single" },
-				},
-				onChange = function(v) save("ahMode", v) end,
-			})
-			local ahTg = Hub.BindFlag(page, "ahOn", { title = "Auto Lelang (Anti-Mental)", desc = "Pilih item lalu nyalakan. Yang mental dimasukin lagi otomatis." })
-			Hub.BindStatus("ah", ahTg)
-			Hub.BindStatus("ahQueue", ahTg)
-			refreshList()
-		end,
-	})
-
-	Hub.OnPageOpen(function(id)
-		if id == "auction" then
-			refreshList()
-		end
-	end)
-end
 
 -- Trade with grouped selection and receive-only automation. Event driven.
 do
@@ -4988,7 +4610,14 @@ do
 		serial = 0, them = nil, known = false, autoBusy = false, readySent = false,
 		failSeq = 0, failMsg = "", stopAt = 0, -- stopAt: waktu bulk add terakhir berhenti
 	}
-	local addSucceededSerial = -1
+	local function sendingToPartner()
+if not Hub.cfg.tradeSendOn or not st.open then return false end
+local id=tonumber(Hub.cfg.tradeTarget)
+local p=id and game:GetService("Players"):GetPlayerByUserId(id)
+return p ~= nil and (st.partnerId == id or (not st.partnerId and st.partner == p.Name))
+end
+local function receiveOnlyTrade() return Hub.cfg.tradeReceiveOnly == true and not sendingToPartner() end
+local addSucceededSerial = -1
     local busy, hold, lastSig = false, 0, "" -- busy: bulk add sedang jalan; hold: status sementara ditahan
 	-- kontrol halaman (baru ada setelah halaman dibangun): kind, item, total, qty, btn, list
 	local ui: { [string]: any } = {}
@@ -5204,6 +4833,8 @@ do
 		return opts
 	end
 
+    Hub.WebTradeOptions = function(d) return buildOptions(scan(d, validKind(Hub.cfg.tradeKind))) end
+
 	-- --------------------------------------------- isi tawaran (data.you)
 	-- daftar { id, n, ord } dari bentuk apa pun: array {id=..}, array {k=,n=},
 	-- array string (fighter), atau dict [id] = true / jumlah
@@ -5334,7 +4965,7 @@ do
 	-- ------------------------------------------------------------- bulk add
 	local function runAdd()
 		if busy or Hub.state.automationPaused then return end
-		if Hub.cfg.tradeReceiveOnly then flash("Matikan Terima saja untuk menambah item", 3)
+		if receiveOnlyTrade() then flash("Matikan Terima saja untuk menambah item", 3)
             return
         end
 		if st.ready then flash("Batalkan READY di game sebelum menambah item", 3)
@@ -5404,7 +5035,7 @@ do
 					busy = false
 					return
 				end
-				if not st.open or st.serial ~= serial or st.ready or Hub.cfg.tradeReceiveOnly or Hub.state.automationPaused
+				if not st.open or st.serial ~= serial or st.ready or receiveOnlyTrade() or Hub.state.automationPaused
                     or Hub.cfg.tradePick ~= pick or validKind(Hub.cfg.tradeKind) ~= kind then
 					stop = "Trade sudah tertutup"
 					break
@@ -5445,7 +5076,7 @@ do
 				if i < n then Hub.Wait(0.1) end
 			end
 			busy = false
-			if ui.btn then ui.btn:SetEnabled(not Hub.cfg.tradeReceiveOnly) end
+			if ui.btn then ui.btn:SetEnabled(not receiveOnlyTrade()) end
 			if stop then
 				-- berhenti di penolakan pertama, tanpa retry otomatis
 				st.stopAt = os.clock() -- event "failed" utk penolakan ini sudah ditampilkan di sini
@@ -5513,7 +5144,7 @@ do
     end
 
     local function autoReady()
-        if not Hub.cfg.tradeReceiveOnly or not st.open or not st.known or busy
+        if not Hub.cfg.tradeReceiveOnly or sendingToPartner() or not st.open or not st.known or busy
             or st.autoBusy or st.ready or st.readySent then return end
         local outgoing, incoming = offerCount(st.you), offerCount(st.them)
         if outgoing ~= 0 or not incoming or incoming < 1 then return end
@@ -5521,7 +5152,7 @@ do
         local serial = st.serial
         Hub.Spawn(function()
             if Hub.IsAlive() and st.serial == serial and st.open and Hub.cfg.tradeReceiveOnly
-                and offerCount(st.you) == 0 and not st.ready then
+                and not sendingToPartner() and offerCount(st.you) == 0 and not st.ready then
                 local ok, res = Hub.Ask("Trade", "ready", true)
                 if not ok or res == false or (type(res) == "table" and res.ok == false) then
                     flash("READY gagal, periksa jendela trade", 4, theme("orange"))
@@ -5598,7 +5229,17 @@ do
 	end
 
 	Hub.Worker({flag="tradeReceiveOnly",key="tradeReceive",idleWait=5,step=function() autoReady() return 2 end})
-    Hub.TradeSync = function(view) onTradeEv("open",view) end
+    Hub.WebTradeSetting = function(key, value)
+if st.open or busy then error("Tutup trade sebelum mengubah pilihan") end
+if key == "tradeTarget" and type(value) == "number" and value > 0 then
+Hub.cfg.tradeTarget = value
+elseif key == "tradeKind" and VALID_KIND[value] then Hub.cfg.tradeKind=value Hub.cfg.tradePick="none"
+elseif key == "tradePick" and type(value) == "string" then Hub.cfg.tradePick=value
+elseif key == "sellLimitedCount" and table.find({0,1,5,10,20,50},value) then Hub.cfg.sellLimitedCount=value
+else error("Pengaturan tidak valid") end
+Hub.SaveCfg()
+end
+Hub.TradeSync = function(view) onTradeEv("open",view) end
     Hub.TradeState = st
 
 	local function connectEv(ev)
@@ -5647,7 +5288,7 @@ do
     Hub.Conn(game:GetService("Players").PlayerRemoving,function() task.defer(targetOptions) end)
     local sentSerial = -1
     Hub.Worker({flag="tradeSendOn",key="tradeSend",idleWait=5,step=function(ctx)
-        if Hub.cfg.tradeReceiveOnly then ctx.Off("Matikan Terima saja sebelum mengirim") return 5 end
+        
         local id = tonumber(Hub.cfg.tradeTarget)
         local target = id and game:GetService("Players"):GetPlayerByUserId(id)
         if not target or target == Hub.Player then ctx.Status("Player tujuan tidak ada di server") return 10 end
@@ -5658,7 +5299,7 @@ do
                 if Hub.cfg.tradePick == "all" or e.pick == Hub.cfg.tradePick
                     or (Hub.cfg.tradeKind == "gear" and Hub.cfg.tradePick == "rarity:" .. tostring(e.s1)) then available = true break end
             end
-            if not available then ctx.Off("Selesai - semua item pilihan sudah dikirim") return 5 end
+            if not available then ctx.Status("Menunggu drop item pilihan berikutnya") return 10 end
             if os.clock() < nextAsk then return 3 end
             nextAsk = os.clock() + 30
             local ok, res = Hub.Ask("Trade","ask",target.UserId)
@@ -5711,13 +5352,13 @@ do
 		build = function(page)
 			page:Section("Terima otomatis")
             page:Toggle({
-                title = "Terima saja",
+                title = "Auto terima",
                 desc = "Terima undangan dan READY otomatis saat tawaranmu kosong dan lawan memasukkan item.",
                 value = Hub.cfg.tradeReceiveOnly == true,
                 onChange = function(v)
                     Hub.cfg.tradeReceiveOnly = v == true
                     Hub.SaveCfg()
-                    if ui.btn then ui.btn:SetEnabled(not v and not busy) end
+                    if ui.btn then ui.btn:SetEnabled(not receiveOnlyTrade() and not busy) end
                     autoReady()
                 end,
             })
@@ -5768,7 +5409,7 @@ do
 				onClick = runAdd,
 			})
 			page:Note("Tambah memasukkan semua stok yang cocok ke tawaran. Gear terpakai dan item terikat dilewati. Mode Terima saja mengunci penambahan item. Hitung mundur selesai mengikuti game.")
-			ui.btn:SetEnabled(not Hub.cfg.tradeReceiveOnly)
+			ui.btn:SetEnabled(not receiveOnlyTrade())
 			page:Section("Tawaranmu Saat Ini")
 			ui.list = page:List({ max = 30 })
 			refresh()
@@ -5798,7 +5439,7 @@ do
     Hub.DefCfg("uiScaleMul", 1)
     Hub.DefCfg("uiGlass", true)
     Hub.LoadCfg()
-    local keys = {"rollOn","freePullOn","hatchOn","crestOn","reforgeOn","ahOn","ramenCookOn","ramenEatOn","raidOn","rushOn","claimOn","tavOn","dupeAutoOn","tradeSendOn","tradeReceiveOnly"}
+    local keys = {"rollOn","freePullOn","hatchOn","crestOn","reforgeOn","sellLimitedOn","ramenCookOn","ramenEatOn","raidOn","rushOn","claimOn","tavOn","dupeAutoOn","tradeSendOn","tradeReceiveOnly"}
     local paused = nil
     function Hub.ToggleAutomation()
         if paused then
@@ -5888,3 +5529,127 @@ do
 
 	print(string.format("[APLHub] v%s loaded token=%d", Hub.VERSION, Hub.TOKEN))
 end
+
+-- APL_WEB_BRIDGE_BEGIN
+do
+    local defaultUrl = "http://127.0.0.1:8787"
+    local defaultKey = "d4918ae7295c542603f6324f33502c990f7e2ae5badd27d1"
+    local options = {url = defaultUrl, key = defaultKey}
+    if typeof(isfile) == "function" and typeof(readfile) == "function" then
+        local ok, saved = pcall(function()
+            if isfile("APL_Web.json") then return HttpService:JSONDecode(readfile("APL_Web.json")) end
+        end)
+        if ok and type(saved) == "table" and type(saved.url) == "string" and type(saved.key) == "string" then options = saved end
+    end
+    local send = request or http_request
+    if type(send) ~= "function" then
+        Hub.Status("web", "HTTP executor tidak tersedia")
+    else
+        local pendingEvents, acknowledgments, applied = {}, {}, {}
+        local previousGear, initialized = {}, false
+        local previousRaid = nil
+        local nextSync = 0.2
+        local session = HttpService:GenerateGUID(false)
+        local eventCounter = 0
+        local flags = {"rollOn","freePullOn","hatchOn","crestOn","reforgeOn","sellLimitedOn","ramenCookOn","ramenEatOn","raidOn","rushOn","claimOn","tavOn","dupeAutoOn","tradeSendOn","tradeReceiveOnly"}
+        local allowed = {}
+        for _, key in ipairs(flags) do allowed[key] = true end
+        local function event(data)
+            eventCounter += 1
+            data.id = tostring(Player.UserId) .. ":" .. session .. ":" .. eventCounter
+            if #pendingEvents >= 40 then table.remove(pendingEvents, 1) end
+            pendingEvents[#pendingEvents + 1] = data
+        end
+        local function apply(command)
+            if command.type == "flag" and allowed[command.key] and type(command.value) == "boolean" then
+                Hub.SetFlag(command.key, command.value)
+            elseif command.type == "performance" and type(command.value) == "number" and command.value >= 0 and command.value <= 3 then
+                Hub.Perf.Apply(math.floor(command.value))
+            elseif command.type == "stop" then
+                Hub.StopAll()
+            elseif command.type == "setting" and Hub.WebTradeSetting then
+                Hub.WebTradeSetting(command.key, command.value)
+            else
+                error("Perintah tidak didukung")
+            end
+            return "Diterapkan pada akun"
+        end
+        local function sync()
+            local started = os.clock()
+            local d = Hub.Data()
+            local current, count, tradeOptions, picks = {}, 0, {}, {}
+            for id, gear in pairs(d.gear or {}) do
+                current[id] = true
+                count += 1
+                local rarity = Hub.M.Meta.GearRarities[gear.r]
+                local name = tostring(Hub.M.Meta.GearName(gear))
+                if initialized and not previousGear[id] then
+                    event({kind="gear", name=name, rarity=rarity and rarity.name or tostring(gear.r), source="Inventaris baru · sumber belum terkonfirmasi"})
+                end
+                if Hub.cfg.tradeKind == "gear" then
+                    for _, option in ipairs({{value="gear:" .. tostring(gear.t),label=name},{value="rarity:" .. tostring(gear.r),label=(rarity and rarity.name or tostring(gear.r)) .. " · semua gear"}}) do
+                        if not picks[option.value] and #tradeOptions < 160 then
+                            picks[option.value] = true
+                            tradeOptions[#tradeOptions+1] = option
+                        end
+                    end
+                end
+            end
+            previousGear, initialized = current, true
+            local wins = tonumber(d.raidWins) or 0
+            if previousRaid and wins > previousRaid then event({kind="raid",name="Raid menang +" .. (wins-previousRaid),source="Data raidWins"}) end
+            previousRaid = wins
+            local playerList = {}
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= Player then playerList[#playerList+1] = {id=player.UserId,name=player.Name} end
+                if #playerList == 100 then break end
+            end
+            local active = {}
+            for _, key in ipairs(flags) do
+                if Hub.cfg[key] then active[#active+1] = key:gsub("On$", "") end
+            end
+            local stateFlags = {}
+            for _, key in ipairs(flags) do stateFlags[key] = Hub.cfg[key] == true end
+            local memory = nil
+            pcall(function() memory=game:GetService("Stats"):GetTotalMemoryUsageMb() end)
+            if Hub.WebTradeOptions then tradeOptions = Hub.WebTradeOptions(d) end
+            local snapshot = {
+                gems=tonumber(d.gems) or 0, raidWins=wins, bag=count, bagCap=Hub.M.Meta.BagCap(d),
+                logs={table.unpack(Hub.log, math.max(1,#Hub.log-9))},
+                activity=#active > 0 and table.concat(active, " · ") or "Idle",
+                flags=stateFlags, perfLevel=Hub.cfg.perfLevel, memoryMb=memory, players=playerList,
+                settings={tradeTarget=Hub.cfg.tradeTarget,tradeKind=Hub.cfg.tradeKind,tradePick=Hub.cfg.tradePick},
+                tradeOptions=tradeOptions,
+            }
+            local payload = HttpService:JSONEncode({id=tostring(Player.UserId),name=Player.Name,snapshot=snapshot,wait=true,events=pendingEvents,acks=acknowledgments})
+            Hub.state.webMetrics = {bytes=#payload,buildMs=(os.clock()-started)*1000,events=#pendingEvents}
+            local result = send({Url=options.url:gsub("/$", "") .. "/api/sync",Method="POST",Headers={["Content-Type"]="application/json",Authorization="Bearer " .. options.key},Body=payload})
+            if type(result) ~= "table" or tonumber(result.StatusCode) ~= 200 then error("Server web tidak menjawab 200") end
+            local response = HttpService:JSONDecode(result.Body)
+            nextSync = 0.2
+            pendingEvents, acknowledgments = {}, {}
+            for _, command in ipairs(response.commands or {}) do
+                local id = tostring(command.id)
+                if not applied[id] then
+                    local ok, message = pcall(apply, command)
+                    applied[id] = {id=command.id,ok=ok,result=tostring(message):sub(1,250)}
+                end
+                acknowledgments[#acknowledgments+1] = applied[id]
+            end
+            if #acknowledgments == 0 then applied = {} end
+            Hub.Status("web", "Terhubung · kontrol langsung")
+        end
+        Hub.Spawn(function()
+            local failures = 0
+            while Hub.IsAlive() do
+                local ok, err = pcall(sync)
+                if ok then failures=0 else
+                    failures = math.min(failures+1,3)
+                    Hub.Status("web", "Belum tersambung: " .. tostring(err):sub(1,100))
+                end
+                task.wait(failures == 0 and nextSync or math.min(120,30*2^failures))
+            end
+        end)
+    end
+end
+-- APL_WEB_BRIDGE_END
