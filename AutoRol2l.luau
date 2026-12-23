@@ -2014,7 +2014,6 @@ do
 	local resourceOriginal = nil
     local resourceProps = setmetatable({}, {__mode="k"})
     local resourceConnections = {}
-    local resourceImages = setmetatable({}, {__mode="k"})
     local resourcesReady = false
     local resourceAdded = nil
     local oldFps = nil
@@ -2121,15 +2120,15 @@ do
 
     -- Release native GUI asset references and stop only verified cosmetic producers.
     local function resourceSet(inst, prop, value)
+        if inst[prop] == value then return end
         local props = resourceProps[inst]
         if not props then props = {} resourceProps[inst] = props end
         if props[prop] == nil then props[prop] = inst[prop] end
-        if inst[prop] ~= value then inst[prop] = value end
+        inst[prop] = value
     end
     local function clearNativeImage(inst)
         if Perf.level ~= 3 then return end
         if inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
-            resourceImages[inst] = true
             if inst.Image ~= "" then resourceSet(inst,"Image","") end
         end
     end
@@ -2150,7 +2149,6 @@ do
             end
         end
         table.clear(resourceProps)
-        table.clear(resourceImages)
         resourceOriginal = nil
         Hub.RestoreId()
     end
@@ -2414,8 +2412,11 @@ do
 
     Hub.Worker({flag=function() return resourcesReady and Perf.level == 3 end,key="perfResources",idleWait=10,step=function()
         local count = 0
-        for inst in pairs(resourceImages) do
-            if inst.Parent then pcall(clearNativeImage,inst) count += 1 else resourceImages[inst] = nil end
+        for inst, props in pairs(resourceProps) do
+            if props.Image ~= nil and inst.Parent then
+                pcall(clearNativeImage,inst)
+                count += 1
+            end
         end
         Hub.Status("perfResources", "AFK aset gambar dilepas - " .. count .. " objek")
         return 15
