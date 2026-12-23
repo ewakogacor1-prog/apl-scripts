@@ -5532,7 +5532,7 @@ end
 
 -- APL_WEB_BRIDGE_BEGIN
 do
-    local defaultUrl = "http://127.0.0.1:8787"
+    local defaultUrl = "https://apl-monitor-view.pages.dev"
     local defaultKey = "d4918ae7295c542603f6324f33502c990f7e2ae5badd27d1"
     local options = {url = defaultUrl, key = defaultKey}
     if typeof(isfile) == "function" and typeof(readfile) == "function" then
@@ -5637,7 +5637,7 @@ do
                 acknowledgments[#acknowledgments+1] = applied[id]
             end
             if #acknowledgments == 0 then applied = {} end
-            Hub.Status("web", "Terhubung · kontrol langsung")
+            Hub.Status("web", "Terhubung · monitor cloud")
         end
         Hub.Spawn(function()
             local failures = 0
