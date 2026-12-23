@@ -920,17 +920,21 @@ do
 		end
 		local minBtn = squareBtn(-60, "-")
 		local closeBtn = squareBtn(-28, "X")
-        local pauseBtn = squareBtn(-126, "ON")
-        pauseBtn.Name = "AutomationPause"
+        local pauseBtn = squareBtn(-126, "PERF")
+        pauseBtn.Name = "PerformanceToggle"
         pauseBtn.Size = UDim2.fromOffset(58, 30)
         pauseBtn.TextSize = 11
+        local function paintPerformance()
+            local enabled = Hub.Perf and Hub.Perf.Level() == 3
+            pauseBtn.Text = enabled and "5 FPS" or "PERF"
+            pauseBtn.TextColor3 = enabled and G.green or G.text
+        end
         Hub.Conn(pauseBtn.Activated, function()
-            if Hub.ToggleAutomation then
-                local on = Hub.ToggleAutomation()
-                pauseBtn.Text = on and "ON" or "PAUSE"
-                pauseBtn.TextColor3 = on and G.text or Color3.fromRGB(255,180,80)
-            end
+            if not Hub.Perf then return end
+            Hub.Perf.Apply(Hub.Perf.Level() == 3 and 0 or 3)
+            paintPerformance()
         end)
+        task.defer(paintPerformance)
 
 		-- posisi jendela disimpan dalam px layar (relatif ke area ScreenGui), diset di relayout()
 		local px, py, userMoved = nil, nil, false
@@ -2447,7 +2451,7 @@ do
     end
     function Perf.SetInteractive(on)
         if Perf.level > 0 and typeof(setfpscap) == "function" then
-            pcall(setfpscap, on and 20 or FPS[Perf.level])
+            pcall(setfpscap, (Perf.level == 3) and 5 or (on and 20 or FPS[Perf.level]))
         end
     end
     Hub.OnCleanup(Perf.Revert)
