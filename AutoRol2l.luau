@@ -2426,7 +2426,7 @@ do
 			if type(gcinfo) == "function" then
 				ctx.Status(string.format("RAM client %.0f MB | Lua %.1f MB", (game:GetService("Stats") :: any):GetTotalMemoryUsageMb(), gcinfo() / 1024))
 			end
-			return 30
+			return 60
 		end,
 	})
 
@@ -2438,7 +2438,7 @@ do
 		step = function(ctx)
 			local pct = Hub.CpuPct()
 			ctx.Status(string.format("Worker Hub %.3f%% perkiraan CPU (%d langkah)", pct, Hub.state.steps or 0))
-			return 30
+			return 60
 		end,
 	})
 
@@ -5532,124 +5532,50 @@ end
 
 -- APL_WEB_BRIDGE_BEGIN
 do
-    local defaultUrl = "https://apl-monitor-view.pages.dev"
-    local defaultKey = "d4918ae7295c542603f6324f33502c990f7e2ae5badd27d1"
-    local options = {url = defaultUrl, key = defaultKey}
-    if typeof(isfile) == "function" and typeof(readfile) == "function" then
-        local ok, saved = pcall(function()
-            if isfile("APL_Web.json") then return HttpService:JSONDecode(readfile("APL_Web.json")) end
-        end)
-        if ok and type(saved) == "table" and type(saved.url) == "string" and type(saved.key) == "string" then options = saved end
-    end
+    local url = "https://apl-monitor-view.pages.dev/api/sync"
+    local key = "d4918ae7295c542603f6324f33502c990f7e2ae5badd27d1"
     local send = request or http_request
-    if type(send) ~= "function" then
-        Hub.Status("web", "HTTP executor tidak tersedia")
-    else
-        local pendingEvents, acknowledgments, applied = {}, {}, {}
-        local previousGear, initialized = {}, false
-        local previousRaid = nil
-        local nextSync = 0.2
+    if type(send) == "function" then
+        local seen, initialized, pending = {}, false, {}
         local session = HttpService:GenerateGUID(false)
-        local eventCounter = 0
-        local flags = {"rollOn","freePullOn","hatchOn","crestOn","reforgeOn","sellLimitedOn","ramenCookOn","ramenEatOn","raidOn","rushOn","claimOn","tavOn","dupeAutoOn","tradeSendOn","tradeReceiveOnly"}
-        local allowed = {}
-        for _, key in ipairs(flags) do allowed[key] = true end
-        local function event(data)
-            eventCounter += 1
-            data.id = tostring(Player.UserId) .. ":" .. session .. ":" .. eventCounter
-            if #pendingEvents >= 40 then table.remove(pendingEvents, 1) end
-            pendingEvents[#pendingEvents + 1] = data
-        end
-        local function apply(command)
-            if command.type == "flag" and allowed[command.key] and type(command.value) == "boolean" then
-                Hub.SetFlag(command.key, command.value)
-            elseif command.type == "performance" and type(command.value) == "number" and command.value >= 0 and command.value <= 3 then
-                Hub.Perf.Apply(math.floor(command.value))
-            elseif command.type == "stop" then
-                Hub.StopAll()
-            elseif command.type == "setting" and Hub.WebTradeSetting then
-                Hub.WebTradeSetting(command.key, command.value)
-            else
-                error("Perintah tidak didukung")
-            end
-            return "Diterapkan pada akun"
-        end
-        local function sync()
-            local started = os.clock()
-            local d = Hub.Data()
-            local current, count, tradeOptions, picks = {}, 0, {}, {}
-            for id, gear in pairs(d.gear or {}) do
-                current[id] = true
-                count += 1
-                local rarity = Hub.M.Meta.GearRarities[gear.r]
-                local name = tostring(Hub.M.Meta.GearName(gear))
-                if initialized and not previousGear[id] then
-                    event({kind="gear", name=name, rarity=rarity and rarity.name or tostring(gear.r), source="Inventaris baru · sumber belum terkonfirmasi"})
-                end
-                if Hub.cfg.tradeKind == "gear" then
-                    for _, option in ipairs({{value="gear:" .. tostring(gear.t),label=name},{value="rarity:" .. tostring(gear.r),label=(rarity and rarity.name or tostring(gear.r)) .. " · semua gear"}}) do
-                        if not picks[option.value] and #tradeOptions < 160 then
-                            picks[option.value] = true
-                            tradeOptions[#tradeOptions+1] = option
+        local sequence = 0
+        Hub.Spawn(function()
+            while Hub.IsAlive() do
+                local ok, err = pcall(function()
+                    local data = Hub.Data()
+                    local current, count = {}, 0
+                    for id, gear in pairs(data.gear or {}) do
+                        current[id] = true
+                        count += 1
+                        if initialized and not seen[id] then
+                            sequence += 1
+                            local rarity = Hub.M.Meta.GearRarities[gear.r]
+                            pending[#pending + 1] = {id=session .. ":" .. sequence, kind="gear", name=tostring(Hub.M.Meta.GearName(gear)), rarity=rarity and rarity.name or tostring(gear.r)}
+                            if #pending > 40 then table.remove(pending, 1) end
                         end
                     end
-                end
-            end
-            previousGear, initialized = current, true
-            local wins = tonumber(d.raidWins) or 0
-            if previousRaid and wins > previousRaid then event({kind="raid",name="Raid menang +" .. (wins-previousRaid),source="Data raidWins"}) end
-            previousRaid = wins
-            local playerList = {}
-            for _, player in ipairs(Players:GetPlayers()) do
-                if player ~= Player then playerList[#playerList+1] = {id=player.UserId,name=player.Name} end
-                if #playerList == 100 then break end
-            end
-            local active = {}
-            for _, key in ipairs(flags) do
-                if Hub.cfg[key] then active[#active+1] = key:gsub("On$", "") end
-            end
-            local stateFlags = {}
-            for _, key in ipairs(flags) do stateFlags[key] = Hub.cfg[key] == true end
-            local memory = nil
-            pcall(function() memory=game:GetService("Stats"):GetTotalMemoryUsageMb() end)
-            if Hub.WebTradeOptions then tradeOptions = Hub.WebTradeOptions(d) end
-            local snapshot = {
-                gems=tonumber(d.gems) or 0, raidWins=wins, bag=count, bagCap=Hub.M.Meta.BagCap(d),
-                logs={table.unpack(Hub.log, math.max(1,#Hub.log-9))},
-                activity=#active > 0 and table.concat(active, " · ") or "Idle",
-                flags=stateFlags, perfLevel=Hub.cfg.perfLevel, memoryMb=memory, players=playerList,
-                settings={tradeTarget=Hub.cfg.tradeTarget,tradeKind=Hub.cfg.tradeKind,tradePick=Hub.cfg.tradePick},
-                tradeOptions=tradeOptions,
-            }
-            local payload = HttpService:JSONEncode({id=tostring(Player.UserId),name=Player.Name,snapshot=snapshot,wait=true,events=pendingEvents,acks=acknowledgments})
-            Hub.state.webMetrics = {bytes=#payload,buildMs=(os.clock()-started)*1000,events=#pendingEvents}
-            local result = send({Url=options.url:gsub("/$", "") .. "/api/sync",Method="POST",Headers={["Content-Type"]="application/json",Authorization="Bearer " .. options.key},Body=payload})
-            if type(result) ~= "table" or tonumber(result.StatusCode) ~= 200 then error("Server web tidak menjawab 200") end
-            local response = HttpService:JSONDecode(result.Body)
-            nextSync = 0.2
-            pendingEvents, acknowledgments = {}, {}
-            for _, command in ipairs(response.commands or {}) do
-                local id = tostring(command.id)
-                if not applied[id] then
-                    local ok, message = pcall(apply, command)
-                    applied[id] = {id=command.id,ok=ok,result=tostring(message):sub(1,250)}
-                end
-                acknowledgments[#acknowledgments+1] = applied[id]
-            end
-            if #acknowledgments == 0 then applied = {} end
-            Hub.Status("web", "Terhubung · monitor cloud")
-        end
-        Hub.Spawn(function()
-            local failures = 0
-            while Hub.IsAlive() do
-                local ok, err = pcall(sync)
-                if ok then failures=0 else
-                    failures = math.min(failures+1,3)
-                    Hub.Status("web", "Belum tersambung: " .. tostring(err):sub(1,100))
-                end
-                task.wait(failures == 0 and nextSync or math.min(120,30*2^failures))
+                    seen, initialized = current, true
+                    local memory, luaMemory
+                    pcall(function() memory = game:GetService("Stats"):GetTotalMemoryUsageMb() end)
+                    pcall(function() luaMemory = gcinfo() / 1024 end)
+                    local snapshot = {
+                        gems=tonumber(data.gems) or 0, bag=count, bagCap=Hub.M.Meta.BagCap(data),
+                        memoryMb=memory, luaMb=luaMemory,
+                        logs={table.unpack(Hub.log, math.max(1, #Hub.log-9))},
+                    }
+                    local payload = HttpService:JSONEncode({id=tostring(Player.UserId),name=Player.Name,snapshot=snapshot,events=pending})
+                    Hub.state.webMetrics = {bytes=#payload,events=#pending}
+                    local result = send({Url=url,Method="POST",Headers={["Content-Type"]="application/json",Authorization="Bearer " .. key},Body=payload})
+                    if type(result) ~= "table" or tonumber(result.StatusCode) ~= 200 then error("Monitor cloud tidak menjawab 200") end
+                    pending = {}
+                    Hub.Status("web", "Terhubung · monitor cloud")
+                end)
+                if not ok then Hub.Status("web", "Belum tersambung: " .. tostring(err):sub(1,100)) end
+                task.wait(15)
             end
         end)
+    else
+        Hub.Status("web", "HTTP executor tidak tersedia")
     end
 end
 -- APL_WEB_BRIDGE_END
